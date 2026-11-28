@@ -1,0 +1,5 @@
+[
+  {"service": "chat-frontend", "address": "0.0.0.0", "port": 8000},
+  {"service": "worker-control", "address": "::", "port": 8001},
+  {"service": "private-lan-example", "address": "10.0.0.10", "port": 8002}
+]

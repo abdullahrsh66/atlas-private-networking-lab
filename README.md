@@ -89,7 +89,16 @@ The server is shared, so I measured before choosing a CPU thread count (same fix
 
 ## How I built it
 
-I designed the network paths, set the privacy and resource requirements, and decided what each stage had to pass. I used AI coding assistants (mainly OpenAI Codex, and Claude) to help with the code. The full Atlas source stays private because it is tied to my home setup; this repo is the part I can share safely.
+I did the infrastructure work myself:
+
+- Installed and configured Ubuntu on the server
+- Set up SSH: key authentication, server configuration and a restricted account
+- Ran the local and reverse tunnels and debugged them when they failed
+- Ran the CPU thread benchmarks and chose the setting
+
+I also designed the network paths and set the privacy and resource requirements. AI coding assistants (mainly OpenAI Codex, and Claude) wrote the Python application code and its tests under my direction.
+
+The full Atlas source stays private because it is tied to my home setup; this repo is the part I can share safely.
 
 ## Files
 

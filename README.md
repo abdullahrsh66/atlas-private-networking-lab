@@ -1,51 +1,65 @@
-# Atlas – private networking homelab
+# Atlas: private networking homelab
 
-Atlas is my home infrastructure project: a self-hosted web service on a small Linux server (2 CPU cores, 8 GB RAM) that I can reach from my own devices without exposing it to the rest of the network. It runs a local AI companion, but this repo is about the **networking and infrastructure** side: service exposure, SSH tunnelling, troubleshooting and capacity planning.
+Atlas is a project I run at home. It's a local AI assistant on a small Linux server, and the server isn't open to the network. I can only reach it through SSH tunnels from my own devices. This repo is about the networking and server side of Atlas, not the AI code.
 
-## Network design
+## The setup
 
-The web service binds only to loopback (`127.0.0.1`). Nothing on the LAN can connect to it directly. All access goes through SSH.
+- **Server:** a laptop running Ubuntu, with 2 CPU cores and 8 GB RAM. It holds the models, the databases and everything Atlas saves.
+- **GPU worker:** my gaming PC (Windows, RTX 3060 Ti). It's optional. I turn it on at the PC when I'm not gaming, and Atlas sends heavier jobs to it. Nothing is stored on it.
+- **Access:** SSH with key login only, plus a restricted account for the worker. Tailscale is on the server so I can reach it from outside the house without opening ports on the router.
 
-| Path | Who opens the SSH connection | Where the forwarded port listens | What else must pass |
-|---|---|---|---|
-| Owner access to the web app | My laptop → server (**local forward**) | Laptop loopback | Atlas login |
-| Optional GPU worker | Windows gaming PC → server (**reverse forward**) | Server loopback | Turned on locally at the PC, plus a fresh authenticated readiness check |
+The web app listens on 127.0.0.1 only, so nothing on the LAN can connect to it directly.
 
-**Local forward (owner access).** My laptop opens SSH to the server and listens on a local port. Traffic to that port is carried over SSH and delivered to the web app on the server's loopback. The app never needs a LAN-facing bind, and it still requires its own login, because SSH secures the connection, not the application.
+## How traffic gets in
 
-**Reverse forward (GPU worker).** My Windows PC (RTX 3060 Ti) opens SSH *to* the server and publishes a port on the server's loopback. Atlas sends jobs to that port and they travel back through the tunnel to the worker on Windows loopback. The PC only makes an outbound connection, and the worker only runs when I enable it at the PC, so gaming keeps priority.
+There are two paths, and they go in opposite directions.
 
-Status: the CPU path runs on its own. The worker's code and offline tests are complete; testing on the real Windows GPU is in progress.
+1. **Me opening the app.** My laptop opens SSH to the server with a local forward (`ssh -L`). The browser talks to a port on my own laptop, SSH carries it to the server, and the server hands it to the app on loopback. The app still has its own login, because SSH protects the connection, not the app.
+2. **The GPU worker.** Here the PC opens SSH to the server with a reverse forward (`ssh -R`). That puts a port on the server's loopback, and Atlas sends jobs into it. They go back through the same connection to the worker on the PC. The PC only ever makes an outbound connection.
 
-Diagrams and the full benchmark: [NETWORK_CASE_STUDY.md](NETWORK_CASE_STUDY.md)
+If the worker is off or doesn't pass its readiness check, Atlas just runs on the server's CPU. So it works without the PC.
 
-## Troubleshooting approach
+Diagrams and the full benchmark are in [NETWORK_CASE_STUDY.md](NETWORK_CASE_STUDY.md).
 
-How I narrow down "I can't reach the app", one layer at a time:
+## Troubleshooting
 
-| Symptom | First check | What it rules in or out |
-|---|---|---|
-| Browser: "connection refused" | Is the SSH forward listening on my laptop, on the address family the browser uses (IPv4 vs IPv6)? | Missing tunnel vs. app problem |
-| SSH login works, page won't load | On the server: is the app bound to loopback on the port the forward targets? (`ss -ltn`) | SSH to the host and forward to the app are separate connections |
-| Page asks for login | Application login and session | Request reached HTTP; changing the bind won't help |
-| Tunnel up, no GPU jobs | Worker enabled at the PC, readiness check passing, job type allowed | An open tunnel isn't permission or capacity |
+When I can't reach the app, I check one layer at a time:
 
-## How this maps to cloud infrastructure
-
-I built this at home, not in a cloud account, but the same design questions apply directly:
-
-| In Atlas | Cloud equivalent |
+| What I see | What I check first |
 |---|---|
-| Service bound to loopback, no LAN exposure | Instance in a private subnet with no public IP |
-| SSH local forward for owner access | Bastion host, AWS SSM port forwarding, Azure Bastion, GCP IAP TCP forwarding |
-| Worker that only connects outbound (reverse tunnel) | Outbound-only agents (e.g. SSM Agent) that need no inbound rules |
-| Checking for wildcard / LAN binds | Reviewing security groups / NSGs for `0.0.0.0/0` inbound rules |
-| Fresh readiness check before sending jobs | Load balancer health checks, readiness probes |
-| Choosing thread count on a shared host | Right-sizing an instance for CPU and cost |
+| "Connection refused" in the browser | Is the forward listening on my laptop, and on IPv4 or IPv6? |
+| SSH logs in but the page won't load | On the server, is the app bound to loopback on the port the forward points to? (`ss -ltn`) |
+| The page asks me to log in | The tunnel is fine. This is the app's own login. |
+| Tunnel is up but no GPU jobs run | Is the worker turned on at the PC and passing the readiness check? |
 
-## Lab: listener-policy checker
+The main thing I learned here is that SSH logging in only proves I reached the server. The forward to the app is a separate connection and has to be checked on its own.
 
-A common mistake is binding a service to `0.0.0.0`, `::` or a LAN address when it should be loopback-only. `check_bindings.py` reads a JSON list of planned listeners and flags anything that isn't loopback. Standard library only, no network access.
+## Sizing the server
+
+The server runs other things too, so I tested CPU thread counts before picking one. Same prompt, three runs each, median shown:
+
+| Threads | Tokens/s | CPU used |
+|---:|---:|---:|
+| 1 | 4.06 | 99% |
+| 2 | 7.23 | 194% |
+| 3 | 8.06 | 290% |
+| 4 | 8.86 | 378% |
+
+Two threads was about 78% faster than one. Four was only about 23% faster than two but used almost the whole machine, so I went with two.
+
+## How it relates to cloud
+
+This isn't in a cloud account, but the ideas match what I studied in my cloud computing course:
+
+- The app on loopback with no LAN access is like an instance in a private subnet with no public IP.
+- The SSH local forward does the same job as a bastion host or AWS SSM port forwarding.
+- The worker that only connects outbound is like an agent that needs no inbound rules.
+- The readiness check is like a load balancer health check.
+- Picking the thread count is like right-sizing an instance.
+
+## Listener checker
+
+A common mistake is binding a service to `0.0.0.0` or a LAN address when it should be loopback only. `check_bindings.py` reads a JSON list of planned listeners and flags anything that isn't loopback. It only uses the Python standard library.
 
 ```sh
 python3 -B check_bindings.py loopback.json
@@ -53,62 +67,37 @@ python3 -B check_bindings.py review.json
 python3 -B -m unittest -v test_bindings
 ```
 
-On Windows, use `py -3` instead of `python3`.
+On Windows, use `py -3` instead of `python3`. Exit code 0 means everything is loopback, 1 means something needs review, and 2 means the file is invalid.
 
-Output for `review.json`:
+It only checks a planned config. To see what's really listening on a Linux machine, use `ss -ltn`.
 
-```text
-REVIEW  chat-frontend  address=0.0.0.0 port=8000  (wildcard bind)
-REVIEW  worker-control  address=:: port=8001  (wildcard bind)
-REVIEW  private-lan-example  address=10.0.0.10 port=8002  (non-loopback interface)
-```
+## What I did myself
 
-Exit codes: `0` all loopback, `1` needs review, `2` invalid file. 8 unit tests cover IPv4 and IPv6 loopback, wildcards, LAN and documentation ranges, IPv4-mapped addresses, bad input and port limits.
 
-It checks the *planned* configuration. On a live Linux host, `ss -ltn` shows what is actually listening.
-
-## Capacity planning
-
-The server is shared, so I measured before choosing a CPU thread count (same fixed workload, three successful runs per setting):
-
-| Threads | Tokens/s (median) | CPU used (median) |
-|---:|---:|---:|
-| 1 | 4.06 | 99% |
-| 2 | 7.23 | 194% |
-| 3 | 8.06 | 290% |
-| 4 | 8.86 | 378% |
-
-(100% = one logical CPU.) Two threads gave ~78% more throughput than one while leaving headroom; four added only ~23% more on top of two but used nearly the whole machine. I chose two. Five other attempts were stopped for resource pressure.
+- Installed and set up Ubuntu on the server
+- Set up SSH: key login, the server config and the restricted account
+- Ran the local and reverse tunnels and fixed them when they failed
+- Ran the thread benchmarks and picked the setting
+- Decided how the two network paths work and what stays private
 
 ## What I learned
 
-- **"SSH works" doesn't mean the app works.** SSH login proves the connection to the host; the forward's target and the app's bind are separate checks.
-- **The side that opens SSH isn't always the side that listens.** With a reverse forward, the port lives on the server even though Windows started the connection.
-- **An open tunnel isn't "ready".** Health checks belong at the application level.
-- **Measure before sizing.** More threads gave diminishing returns on a shared machine.
+- SSH working doesn't mean the app works.
+- With a reverse forward, the side that starts SSH isn't the side that listens.
+- An open tunnel isn't the same as ready. The check has to happen at the app level.
+- Measure first, then pick the size.
 
-## How I built it
+## What's next
 
-I did the infrastructure work myself:
+I'm moving the server to a home fiber connection soon, and I'll set up remote access again there.
 
-- Installed and configured Ubuntu on the server
-- Set up SSH: key authentication, server configuration and a restricted account
-- Ran the local and reverse tunnels and debugged them when they failed
-- Ran the CPU thread benchmarks and chose the setting
+## Notes
 
-I also designed the network paths and set the privacy and resource requirements.
-
-The full Atlas source stays private because it is tied to my home setup; this repo is the part I can share safely.
-
-## Files
+The full Atlas code stays private because it's tied to my home setup. The example files use made-up services and addresses. This is a homelab, not a cloud deployment.
 
 | File | What it is |
 |---|---|
-| `NETWORK_CASE_STUDY.md` | Diagrams, full benchmark, reliability checks |
-| `check_bindings.py` | Listener-policy checker |
-| `test_bindings.py` | Unit tests |
-| `loopback.json`, `review.json` | Example inputs (made-up services and ports) |
-
-## Limitations
-
-Example data is invented. The checker reviews a planned configuration only; real reachability also depends on firewall rules, routes and live listeners. Atlas is a homelab, not a cloud deployment.
+| `NETWORK_CASE_STUDY.md` | Diagrams, full benchmark and reliability checks |
+| `check_bindings.py` | Listener checker |
+| `test_bindings.py` | Unit tests for the checker |
+| `loopback.json`, `review.json` | Example inputs |
